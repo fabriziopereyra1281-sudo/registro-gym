@@ -708,7 +708,10 @@ export default function App() {
     );
   }
 
-  async function addLog(entry) {
+  // silent: para cargas en lote (ver "Repetir rutina completa" en HoyTab),
+  // donde un toast por cada serie insertada saturaria la pantalla -- el
+  // llamador muestra un unico resumen al terminar.
+  async function addLog(entry, { silent = false } = {}) {
     const row = {
       user_id: session.user.id,
       date: entry.date,
@@ -729,14 +732,14 @@ export default function App() {
       const { data, error } = await supabase.from("workout_logs").insert(row).select().single();
       if (!error && data) {
         setLogs((prev) => [...prev, mapLogRow(data)]);
-        showToast(entry.prLabel ? `🏆 ¡Nuevo PR! ${entry.prLabel}` : "Set guardado");
+        if (!silent) showToast(entry.prLabel ? `🏆 ¡Nuevo PR! ${entry.prLabel}` : "Set guardado");
         return;
       }
     }
     const id = tempId();
     setLogs((prev) => [...prev, mapLogRow({ id, ...row })]);
     setOfflineQueue((prev) => [...prev, { id, table: "workout_logs", op: "insert", row }]);
-    showToast("📡 Set guardado sin conexión — se sube solo");
+    if (!silent) showToast("📡 Set guardado sin conexión — se sube solo");
   }
 
   async function updateLog(id, patch) {
@@ -1784,6 +1787,57 @@ function HoyTab({
       .sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
   }
 
+  // Todas las series de la sesion anterior mas reciente de este ejercicio
+  // (antes de entryDate) -- para "Repetir rutina completa". Trae el grupo
+  // completo de esa fecha (ej. las 3 series de piramidal con sus pesos
+  // distintos), no un solo valor promediado.
+  function previousSessionSetsFor(exerciseId) {
+    const prior = logs.filter((l) => l.exerciseId === exerciseId && l.date < entryDate);
+    if (prior.length === 0) return [];
+    const maxDate = prior.reduce((m, l) => (l.date > m ? l.date : m), prior[0].date);
+    return prior
+      .filter((l) => l.date === maxDate)
+      .sort((a, b) => (a.createdAt || "").localeCompare(b.createdAt || ""));
+  }
+
+  // Que ejercicios del dia se pueden repetir de un toque: los que todavia
+  // no tienen ninguna serie cargada en entryDate (no se pisa lo ya hecho a
+  // mano) y que tienen una sesion anterior de la cual copiar.
+  const repeatPreview = useMemo(() => {
+    if (!day) return [];
+    return day.exercises
+      .filter((ex) => setsLoggedFor(ex.id).length === 0)
+      .map((ex) => ({ exercise: ex, sets: previousSessionSetsFor(ex.id) }))
+      .filter((item) => item.sets.length > 0);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [day, logs, entryDate]);
+
+  async function repeatFullRoutine() {
+    if (repeatPreview.length === 0) {
+      showToast("No hay nada para repetir: o ya cargaste todo hoy, o ningun ejercicio tiene una sesion anterior.");
+      return;
+    }
+    const totalSets = repeatPreview.reduce((s, item) => s + item.sets.length, 0);
+    const ok = window.confirm(
+      `Vas a cargar ${totalSets} series en ${repeatPreview.length} ejercicio${repeatPreview.length === 1 ? "" : "s"}, igual que tu última sesión de cada uno. ¿Confirmás?`
+    );
+    if (!ok) return;
+    for (const item of repeatPreview) {
+      for (const s of item.sets) {
+        await addLog(
+          {
+            date: entryDate, day: selectedDay, exerciseId: item.exercise.id, exerciseName: item.exercise.name,
+            unilateral: item.exercise.unilateral,
+            weight: s.weight, reps: s.reps, weightR: s.weightR, repsR: s.repsR, weightL: s.weightL, repsL: s.repsL,
+            rir: s.rir, sets: 1,
+          },
+          { silent: true }
+        );
+      }
+    }
+    showToast(`Rutina repetida: ${totalSets} series cargadas en ${repeatPreview.length} ejercicio${repeatPreview.length === 1 ? "" : "s"}`);
+  }
+
   // Devolucion diaria de entrenamiento/sedentarismo (ver DailyActivityCard
   // mas abajo): siempre sobre HOY, independiente de entryDate (que es solo
   // para completar una sesion vieja sin cargar).
@@ -1948,6 +2002,11 @@ function HoyTab({
         </div>
       ) : (
         <div className="cardlist">
+          {repeatPreview.length > 0 && (
+            <button className="save-btn" style={{ background: "rgba(192,138,62,0.16)", color: "#C08A3E", marginTop: 0 }} onClick={repeatFullRoutine}>
+              ⟳ Repetir rutina completa (igual que la última vez)
+            </button>
+          )}
           {day.exercises.length === 0 ? (
             <div className="empty">Este día todavía no tiene ejercicios. Tocá "Editar rutina" para agregarlos.</div>
           ) : (
